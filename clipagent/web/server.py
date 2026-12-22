@@ -23,6 +23,7 @@ from fastapi.staticfiles import StaticFiles
 
 from ..config import Settings
 from ..media import is_url, probe
+from ..transcribe import remote_enabled
 from .jobs import JobStore, Workers, new_clip_dict
 
 STATIC = Path(__file__).parent / "static"
@@ -67,6 +68,8 @@ class PublicLimits:
     max_clips: int = 5
     job_ttl_hours: float = 24
     max_queue: int = 8
+    max_project_clips: int = 15    # including clips added in the editor
+    max_pending_renders: int = 3   # editor re-renders one visitor can have waiting
     whisper_models: tuple = ("base", "small")
 
     @classmethod
@@ -79,7 +82,9 @@ class PublicLimits:
                    max_minutes=float(e("CLIPAGENT_MAX_MINUTES", 30)),
                    max_clips=int(e("CLIPAGENT_MAX_CLIPS", 5)),
                    job_ttl_hours=float(e("CLIPAGENT_JOB_TTL_HOURS", 24)),
-                   max_queue=int(e("CLIPAGENT_MAX_QUEUE", 8)))
+                   max_queue=int(e("CLIPAGENT_MAX_QUEUE", 8)),
+                   max_project_clips=int(e("CLIPAGENT_MAX_PROJECT_CLIPS", 15)),
+                   max_pending_renders=int(e("CLIPAGENT_MAX_PENDING_RENDERS", 3)))
 
 
 def _feature(name: str, default: bool) -> bool:
@@ -89,8 +94,8 @@ def _feature(name: str, default: bool) -> bool:
 
 @dataclasses.dataclass
 class Features:
-    """Parts of the studio that can be switched off. Both are off by default on a
-    public studio: links (YouTube often blocks servers) and the clip editor."""
+    """Parts of the studio that can be switched off. Links are off by default on a
+    public studio because YouTube often blocks servers."""
 
     links: bool = True      # start a project from a URL
     editing: bool = True    # trim, retitle, restyle and re-render clips; add custom clips
@@ -98,7 +103,7 @@ class Features:
     @classmethod
     def from_env(cls, public: bool) -> "Features":
         return cls(links=_feature("CLIPAGENT_LINKS", not public),
-                   editing=_feature("CLIPAGENT_EDITING", not public))
+                   editing=_feature("CLIPAGENT_EDITING", True))
 
 
 VISITOR_COOKIE = "clipagent_visitor"
@@ -111,8 +116,8 @@ def create_app(data_dir: str | Path = "clipagent-data", start_workers: bool = Tr
     store = JobStore(data_dir)
     workers = Workers(store) if start_workers else None
     if workers:
-        for job_id in store.recover():
-            workers.process(job_id)
+        for task in store.recover():
+            workers.submit(task)
     if limits.enabled and start_workers:
         def janitor() -> None:
             while True:
@@ -123,8 +128,9 @@ def create_app(data_dir: str | Path = "clipagent-data", start_workers: bool = Tr
         threading.Thread(target=janitor, daemon=True).start()
     token = os.environ.get("CLIPAGENT_WEB_TOKEN", "")
     app = FastAPI(title="clipagent", docs_url="/api/docs")
-    app.state.store, app.state.workers = store, workers
+    app.state.store, app.state.workers, app.state.limits = store, workers, limits
     status_cache: dict = {}
+    edit_gate = threading.Lock()  # makes "check the limit, then change" one step
 
     @app.middleware("http")
     async def auth(request: Request, call_next):
@@ -200,11 +206,34 @@ def create_app(data_dir: str | Path = "clipagent-data", start_workers: bool = Tr
     def config():
         return {"public": limits.enabled,
                 "limits": dataclasses.asdict(limits) if limits.enabled else None,
-                "features": dataclasses.asdict(features)}
+                "features": dataclasses.asdict(features),
+                "cloud_gpu": remote_enabled()}
 
     def _require_editing() -> None:
         if not features.editing:
             raise HTTPException(403, "Editing clips is turned off on this studio.")
+
+    def _require_settled(job: dict) -> None:
+        # While a project is processing, its worker owns clips.json and would undo the change.
+        if job["status"] in ("queued", "running"):
+            raise HTTPException(409, "Wait for this project to finish processing first.")
+
+    def _require_render_slot(request: Request) -> None:
+        if limits.enabled and store.pending_renders(_owner(request)) >= limits.max_pending_renders:
+            raise HTTPException(429, f"You already have {limits.max_pending_renders} clips rendering. "
+                                     "Wait for one to finish.")
+
+    def _clean_edit(body: dict) -> dict:
+        changes = {k: v for k, v in body.items() if k in CLIP_EDIT_KEYS}
+        if "options" in changes:
+            allowed = set(Settings.clip_option_keys())
+            changes["options"] = {k: v for k, v in (changes["options"] or {}).items() if k in allowed}
+            if "layout" in changes["options"] and changes["options"]["layout"] not in (
+                    "auto", "crop", "split", "blur"):
+                raise HTTPException(400, "bad layout")
+        if "hashtags" in changes:
+            changes["hashtags"] = [str(h).strip().lstrip("#") for h in changes["hashtags"] if str(h).strip()]
+        return changes
 
     # ----------------------------------------------------------------- jobs
     @app.get("/api/jobs")
@@ -340,17 +369,10 @@ def create_app(data_dir: str | Path = "clipagent-data", start_workers: bool = Tr
     @app.patch("/api/jobs/{job_id}/clips/{clip_id}")
     def edit_clip(job_id: str, clip_id: str, request: Request, body: dict = Body(...),
                   render: bool = True):
-        _job(job_id, request)
+        job = _job(job_id, request)
         _require_editing()
-        changes = {k: v for k, v in body.items() if k in CLIP_EDIT_KEYS}
-        if "options" in changes:
-            allowed = set(Settings.clip_option_keys())
-            changes["options"] = {k: v for k, v in (changes["options"] or {}).items() if k in allowed}
-            if "layout" in changes["options"] and changes["options"]["layout"] not in (
-                    "auto", "crop", "split", "blur"):
-                raise HTTPException(400, "bad layout")
-        if "hashtags" in changes:
-            changes["hashtags"] = [str(h).strip().lstrip("#") for h in changes["hashtags"] if str(h).strip()]
+        _require_settled(job)
+        changes = _clean_edit(body)
 
         def apply(m: dict) -> dict:
             c = _find(m, clip_id)
@@ -362,38 +384,50 @@ def create_app(data_dir: str | Path = "clipagent-data", start_workers: bool = Tr
                 c["text"] = _text_between(job_id, start, end)
                 c["duration"] = round(end - start, 2)
             needs_render = any(k in changes and changes[k] != c.get(k) for k in RENDER_KEYS)
+            if render and needs_render:
+                _require_render_slot(request)
             c.update(changes)
             return {"clip": dict(c), "needs_render": needs_render}
 
-        try:
-            result = store.edit_manifest(job_id, apply)
-        except KeyError:
-            raise HTTPException(409, "clips are not ready yet")
-        if render and result["needs_render"] and workers:
-            workers.render(job_id, clip_id)
+        with edit_gate:
+            try:
+                result = store.edit_manifest(job_id, apply)
+            except KeyError:
+                raise HTTPException(409, "clips are not ready yet")
+            if render and result["needs_render"] and workers:
+                workers.render(job_id, clip_id)
         return _clip_urls(job_id, result["clip"])
 
     @app.post("/api/jobs/{job_id}/clips")
     def add_clip(job_id: str, request: Request, body: dict = Body(...)):
-        _job(job_id, request)
+        job = _job(job_id, request)
         _require_editing()
+        _require_settled(job)
+        changes = _clean_edit(body)
         start, end = float(body.get("start", 0)), float(body.get("end", 0))
         title = str(body.get("title", "")).strip() or "Custom clip"
 
         def apply(m: dict) -> dict:
             _check_range(m, start, end)
+            if limits.enabled and len(m["clips"]) >= limits.max_project_clips:
+                raise HTTPException(429, f"Projects are limited to {limits.max_project_clips} clips here. "
+                                         "Delete one first.")
             clip = new_clip_dict(start, end, title, _text_between(job_id, start, end))
+            clip.update({k: changes[k] for k in ("description", "hashtags", "options") if changes.get(k)})
             m["clips"].append(clip)
             return clip
 
-        clip = store.edit_manifest(job_id, apply)
-        if workers:
-            workers.render(job_id, clip["id"])
+        with edit_gate:
+            _require_render_slot(request)
+            clip = store.edit_manifest(job_id, apply)
+            if workers:
+                workers.render(job_id, clip["id"])
         return clip
 
     @app.delete("/api/jobs/{job_id}/clips/{clip_id}")
     def delete_clip(job_id: str, clip_id: str, request: Request):
-        _job(job_id, request)
+        _require_settled(_job(job_id, request))
+
         def apply(m: dict) -> None:
             c = _find(m, clip_id)
             if c.get("output_path"):
@@ -404,11 +438,14 @@ def create_app(data_dir: str | Path = "clipagent-data", start_workers: bool = Tr
 
     @app.post("/api/jobs/{job_id}/clips/{clip_id}/render")
     def rerender(job_id: str, clip_id: str, request: Request):
-        _job(job_id, request)
+        job = _job(job_id, request)
         _require_editing()
+        _require_settled(job)
         _find(store.manifest(job_id) or {"clips": []}, clip_id)
-        if workers:
-            workers.render(job_id, clip_id)
+        with edit_gate:
+            _require_render_slot(request)
+            if workers:
+                workers.render(job_id, clip_id)
         return {"ok": True}
 
     # ----------------------------------------------------------------- files

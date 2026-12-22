@@ -61,6 +61,10 @@ def _whisper_cached(size: str) -> bool:
 
 
 def gpu_status() -> tuple[bool, str]:
+    from .transcribe import remote_enabled
+
+    if remote_enabled():
+        return True, "transcription runs on a cloud GPU"
     try:
         import ctranslate2  # type: ignore
 

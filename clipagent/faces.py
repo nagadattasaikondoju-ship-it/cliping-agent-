@@ -18,7 +18,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .env import CACHE_DIR
+from .env import CACHE_DIR, write_atomic
 
 YUNET_URLS = (
     "https://media.githubusercontent.com/media/opencv/opencv_zoo/main/models/"
@@ -42,7 +42,7 @@ def _yunet_model() -> Path | None:
             with urllib.request.urlopen(url, timeout=30) as resp:
                 data = resp.read()
             if len(data) > 100_000:  # guard against LFS pointers / error pages
-                path.write_bytes(data)
+                write_atomic(path, lambda tmp: tmp.write_bytes(data))
                 return path
         except Exception:
             continue

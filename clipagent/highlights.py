@@ -59,6 +59,39 @@ def split_sentences(words: list[Word]) -> list[Sentence]:
     return sentences
 
 
+_TITLE_WEAK_ENDS = {
+    "a", "an", "the", "and", "or", "but", "so", "of", "to", "in", "on", "at", "for", "with", "from",
+    "by", "about", "as", "if", "that", "which", "who", "is", "are", "was", "were", "be", "my", "your", "our",
+    "his", "her", "their", "its", "i", "we", "you", "they", "he", "she", "it", "because", "when",
+    "here's", "that's", "it's", "there's", "i'm", "this", "not", "very", "than", "then",
+}
+
+
+def short_title(text: str, max_words: int = 9) -> str:
+    """An on-screen title from the clip's opening words that never stops mid-thought.
+
+    Used when no AI key is set. Whole sentences if they fit, else the opening
+    clause, else the opening words without a dangling "the" or "here's".
+    """
+    sentences = re.split(r"(?<=[.!?…])\s+", text.strip())
+    while len(sentences) > 1 and len(sentences[0].split()) < 3:
+        sentences.pop(0)  # "Yeah." or "Right?" says nothing on its own
+    picked: list[str] = []
+    for s in sentences:
+        if len(picked) + len(s.split()) > max_words:
+            break
+        picked += s.split()
+    if picked:
+        return " ".join(picked)
+    words = sentences[0].split()[: max_words - 1]
+    for i in range(len(words) - 1, 1, -1):
+        if words[i][-1] in ",;:":
+            return " ".join(words[: i + 1]).rstrip(",;:")
+    while len(words) > 3 and _norm(words[-1]) in _TITLE_WEAK_ENDS:
+        words.pop()
+    return " ".join(words).rstrip(",;:-– ")
+
+
 def generate_candidates(transcript: Transcript, settings: Settings) -> list[Clip]:
     """Every window that starts and ends on a sentence boundary and fits the length band."""
     sentences = split_sentences(transcript.words)
