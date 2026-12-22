@@ -31,7 +31,7 @@ class Settings:
     # else Gemini if GEMINI_API_KEY is set, else heuristics only.
     use_llm: bool = True
     llm_provider: str = "auto"  # auto | anthropic | gemini
-    llm_model: str = ""  # empty = provider default (claude-opus-5-5 / gemini-flash-latest)
+    llm_model: str = ""  # empty = provider default (claude-opus-5-5 / newest Gemini Flash)
     llm_effort: str = "medium"
     llm_weight: float = 0.6  # share of the final virality score that comes from the LLM
 

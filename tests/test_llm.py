@@ -140,7 +140,7 @@ def test_gemini_provider(monkeypatch):
     assert seen["api_key"] == "gem-key"
     assert clips[0].title == "Gemini pick" and clips[0].llm_score == 88
     req = calls[0]
-    assert req["model"] == "gemini-2.5-flash"  # listing failed -> safe fallback
+    assert req["model"] == "gemini-3.5-flash"  # listing failed -> safe fallback
     cfg = req["config"]
     assert cfg.response_mime_type == "application/json"
     assert "additionalProperties" not in json.dumps(cfg.response_json_schema)
@@ -175,3 +175,51 @@ def test_gemini_auto_picks_newest_flash_and_skips_busy_models(monkeypatch):
     # 3.10 > 3.8 numerically; it is busy, so it is retried once and then 3.8 is used.
     assert tried == ["gemini-3.10-flash", "gemini-3.10-flash", "gemini-3.8-flash"]
     assert clips[0].title == "ok"
+
+
+def _gemini_run(monkeypatch, **kw):
+    pytest.importorskip("google.genai")
+    monkeypatch.setenv("GEMINI_API_KEY", "k")
+    monkeypatch.setattr("clipagent.llm.time.sleep", lambda s: None)
+    calls, logs = [], []
+    _fake_genai(monkeypatch, payload={"clips": [_clip(4.0, 22.5, 80, "ok")]}, calls=calls, **kw)
+    s = Settings(num_clips=1, min_duration=8, max_duration=25, target_duration=15)
+    find_clips(make_transcript(SENTENCES * 2), None, s, log=logs.append)
+    return [c["model"] for c in calls], logs
+
+
+def test_gemini_uses_flash_lite_when_every_flash_model_is_busy(monkeypatch):
+    flash = {"gemini-3.8-flash", "gemini-3.7-flash", "gemini-3.6-flash"}
+    tried, _ = _gemini_run(monkeypatch, busy=flash | {"gemini-3.5-flash-lite"},
+                           available=[*flash, "gemini-3.1-flash-lite", "gemini-3.5-flash-lite"])
+    assert tried[-1] == "gemini-3.1-flash-lite" and flash < set(tried)
+
+
+def test_gemini_tries_again_when_everything_was_busy(monkeypatch):
+    busy = {"gemini-3.8-flash", "gemini-3.5-flash", "gemini-3.5-flash-lite"}
+    waits = []
+
+    def free_up_later(seconds):  # a model becomes free during the long wait
+        waits.append(seconds)
+        if seconds > 10:
+            busy.discard("gemini-3.8-flash")
+
+    pytest.importorskip("google.genai")
+    monkeypatch.setenv("GEMINI_API_KEY", "k")
+    _fake_genai(monkeypatch, payload={"clips": [_clip(4.0, 22.5, 80, "ok")]}, available=sorted(busy))
+    from google import genai
+    client = genai.Client()
+    client.models.busy = busy
+    monkeypatch.setattr(genai, "Client", lambda **kw: client)
+    monkeypatch.setattr("clipagent.llm.time.sleep", free_up_later)
+    s = Settings(num_clips=1, min_duration=8, max_duration=25, target_duration=15)
+    clips = find_clips(make_transcript(SENTENCES * 2), None, s, log=lambda *_: None)
+    assert clips[0].title == "ok" and max(waits) > 10
+
+
+def test_gemini_does_not_wait_forever(monkeypatch):
+    clock = iter(range(0, 100_000, 100))  # every look at the clock is 100 s later
+    monkeypatch.setattr("clipagent.llm.time.monotonic", lambda: next(clock))
+    flash = ["gemini-3.8-flash", "gemini-3.7-flash", "gemini-3.6-flash", "gemini-3.5-flash"]
+    tried, logs = _gemini_run(monkeypatch, busy=set(flash), available=flash)
+    assert len(tried) <= 3 and any("heuristic" in line for line in logs)

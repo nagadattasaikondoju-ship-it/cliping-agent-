@@ -13,7 +13,7 @@ import subprocess
 import urllib.request
 from pathlib import Path
 
-from .env import CACHE_DIR
+from .env import CACHE_DIR, write_atomic
 
 EMOJI_SIZE = 160
 
@@ -127,7 +127,7 @@ def _render_with_font(emoji: str, out: Path) -> bool:
         scale = EMOJI_SIZE / max(img.size)
         img = img.resize((max(1, int(img.width * scale)), max(1, int(img.height * scale))),
                          Image.LANCZOS)
-        img.save(out)
+        write_atomic(out, img.save)
         return True
     except Exception:
         return False
@@ -143,7 +143,7 @@ def _render_with_twemoji(emoji: str, out: Path) -> bool:
         from PIL import Image
 
         img = Image.open(BytesIO(data)).convert("RGBA").resize((EMOJI_SIZE, EMOJI_SIZE), Image.LANCZOS)
-        img.save(out)
+        write_atomic(out, img.save)
         return True
     except Exception:
         return False

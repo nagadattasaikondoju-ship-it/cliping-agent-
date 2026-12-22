@@ -22,7 +22,7 @@ import numpy as np
 
 from .captions import caption_layout, emoji_events, write_ass
 from .config import Settings
-from .highlights import heuristic_highlights, score_clip, select_top, snap_to_words
+from .highlights import heuristic_highlights, score_clip, select_top, short_title, snap_to_words
 from .media import VideoInfo, download, extract_audio, is_url, loudness_envelope, probe
 from .models import Clip, ScoreBreakdown, Transcript
 from .transcribe import load_transcript, save_transcript, transcribe
@@ -70,7 +70,7 @@ def find_clips(transcript: Transcript, loudness, settings: Settings, log=print) 
             if all(min(c.end, o.end) - max(c.start, o.start) <= settings.max_overlap * min(c.duration, o.duration)
                    for o in chosen):
                 if not c.title:
-                    c.title = " ".join(c.text.split()[:7])
+                    c.title = short_title(c.text)
                     c.hook = c.title
                 chosen.append(c)
 
@@ -226,6 +226,8 @@ class Project:
             clip.broll = [c.to_dict() for c in cuts]
 
         out_path = self.out / f"{name}.mp4"
+        if any(c is not clip and c.output_path == str(out_path) for c in self.clips):
+            out_path = self.out / f"{name}_{clip.id}.mp4"  # don't overwrite another clip's video
         if clip.output_path and Path(clip.output_path) != out_path:
             Path(clip.output_path).unlink(missing_ok=True)  # replaced by a re-render
         try:

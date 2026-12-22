@@ -109,7 +109,9 @@ def _clamp(x: float) -> float:
 
 # "auto" for Gemini = the newest Flash model this key can use (see _gemini_candidates).
 DEFAULT_MODELS = {"anthropic": "claude-opus-5-5", "gemini": "auto"}
-GEMINI_FALLBACK = "gemini-2.5-flash"
+GEMINI_FALLBACK = "gemini-3.5-flash"
+GEMINI_TRY_SECONDS = 40     # one request, then the next model
+GEMINI_TOTAL_SECONDS = 180  # all tries together, then the built-in scorer takes over
 
 
 class LLMUnavailable(Exception):
@@ -183,15 +185,16 @@ def _gemini_schema(schema):
     return schema
 
 
-def _gemini_version(name: str) -> tuple[int, ...] | None:
-    """(3, 8) for 'gemini-3.8-flash'; None for previews, lite, image or other variants."""
-    m = re.fullmatch(r"gemini-(\d+(?:\.\d+)?)-flash", name)
+def _gemini_version(name: str, kind: str = "flash") -> tuple[int, ...] | None:
+    """(3, 8) for 'gemini-3.8-flash'; None for previews, image or other variants."""
+    m = re.fullmatch(rf"gemini-(\d+(?:\.\d+)?)-{kind}", name)
     return tuple(int(x) for x in m.group(1).split(".")) if m else None
 
 
 def _gemini_candidates(client, wanted: str) -> list[str]:
     """Models to try in order. An explicit model is used as-is; "auto" means the
-    stable Flash models this key can call, newest first."""
+    stable Flash models this key can call, newest first, then two Flash-Lite
+    models (weaker, but often free when the others are overloaded)."""
     if wanted != "auto":
         return [wanted]
     try:
@@ -201,7 +204,8 @@ def _gemini_candidates(client, wanted: str) -> list[str]:
     flash = sorted((n for n in names if _gemini_version(n)), key=_gemini_version, reverse=True)
     if GEMINI_FALLBACK not in flash:
         flash.append(GEMINI_FALLBACK)
-    return flash[:4]
+    lite = [n for n in names if _gemini_version(n, "flash-lite")]
+    return flash[:3] + sorted(lite, key=lambda n: _gemini_version(n, "flash-lite"), reverse=True)[:2]
 
 
 def _ask_gemini(model: str, system: str, user: str, settings: Settings, log=print,
@@ -213,7 +217,7 @@ def _ask_gemini(model: str, system: str, user: str, settings: Settings, log=prin
         raise LLMUnavailable("google-genai is not installed (pip install google-genai)")
 
     key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
-    client = genai.Client(api_key=key, http_options=types.HttpOptions(timeout=300_000))
+    client = genai.Client(api_key=key, http_options=types.HttpOptions(timeout=GEMINI_TRY_SECONDS * 1000))
     config = types.GenerateContentConfig(
         system_instruction=system,
         response_mime_type="application/json",
@@ -221,31 +225,47 @@ def _ask_gemini(model: str, system: str, user: str, settings: Settings, log=prin
         max_output_tokens=32000,
     )
     last = "no Gemini model available"
-    for name in _gemini_candidates(client, model):
-        for attempt in range(2):
-            try:
-                log(f"  trying {name}...")
-                response = client.models.generate_content(model=name, contents=user, config=config)
-                text = response.text or ""
-                if text:
-                    return text
-                last = f"{name} returned an empty response (blocked or truncated)"
-                break
-            except errors.APIError as exc:
-                if exc.code in (400, 401, 403) and "key" in str(exc).lower():
-                    raise LLMUnavailable("the Gemini API key was rejected")
-                if exc.code == 404:
-                    last = f"Gemini model '{name}' not found - set GEMINI_MODEL to one your key can use"
+    give_up = time.monotonic() + GEMINI_TOTAL_SECONDS
+    names = _gemini_candidates(client, model)
+    for pause in (0, 15, 30):  # when every model is busy, wait and go round again
+        if pause:
+            log(f"  every model is busy - trying again in {pause}s")
+            time.sleep(pause)
+        busy = []
+        for name in names:
+            for attempt in range(2):
+                if time.monotonic() > give_up:
+                    raise LLMUnavailable(f"Gemini took too long ({last})")
+                try:
+                    log(f"  trying {name}...")
+                    response = client.models.generate_content(model=name, contents=user, config=config)
+                    text = response.text or ""
+                    if text:
+                        return text
+                    last = f"{name} returned an empty response (blocked or truncated)"
                     break
-                if exc.code in (429, 500, 503, 504):  # busy or quota: retry, then try an older model
-                    last = f"{name} is busy or over quota ({exc.code})"
-                    if attempt == 0:
-                        time.sleep(retry_wait)
-                    continue
-                raise LLMUnavailable(f"Gemini API error {exc.code}")
-            except Exception as exc:  # network errors, timeouts
-                last = f"could not reach Gemini ({exc.__class__.__name__})"
-                break
+                except errors.APIError as exc:
+                    if exc.code in (400, 401, 403) and "key" in str(exc).lower():
+                        raise LLMUnavailable("the Gemini API key was rejected")
+                    if exc.code == 404:
+                        last = f"Gemini model '{name}' not found - set GEMINI_MODEL to one your key can use"
+                        break
+                    if exc.code in (429, 500, 503, 504):  # busy or quota: retry, then try an older model
+                        last = f"{name} is busy or over quota ({exc.code})"
+                        if name not in busy:
+                            busy.append(name)
+                        if exc.code == 504:  # it already used its full time; don't wait again
+                            break
+                        if attempt == 0:
+                            time.sleep(retry_wait)
+                        continue
+                    raise LLMUnavailable(f"Gemini API error {exc.code}")
+                except Exception as exc:  # network errors, timeouts
+                    last = f"could not reach Gemini ({exc.__class__.__name__})"
+                    break
+        names = busy
+        if not names:
+            break
     raise LLMUnavailable(last)
 
 

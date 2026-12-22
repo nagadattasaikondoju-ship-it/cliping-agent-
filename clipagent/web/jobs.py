@@ -1,14 +1,16 @@
 """Job storage and background workers for the web UI.
 
 Every job is a folder: data/jobs/<id>/job.json plus a clipagent Project
-(clips.json, rendered clips, .work/). Heavy work (transcription, rendering)
-runs one task at a time on a worker thread.
+(clips.json, rendered clips, .work/). Up to CLIPAGENT_WORKERS projects are
+processed at once; re-renders from the editor have a thread of their own, so
+they never wait behind a long video.
 """
 
 from __future__ import annotations
 
 import dataclasses
 import json
+import os
 import queue
 import shutil
 import threading
@@ -20,6 +22,9 @@ from typing import Any, Callable
 
 from ..config import Settings
 from ..models import Clip
+
+
+UNFINISHED = ("queued", "rendering")  # clip states that still need a render
 
 
 class JobStore:
@@ -117,15 +122,33 @@ class JobStore:
             tmp.replace(self.manifest_path(job_id))
             return result
 
-    def recover(self) -> list[str]:
-        """After a restart: requeue queued jobs, flag ones that were mid-run."""
-        requeue = []
-        for job in self.list():
+    def recover(self) -> list[tuple]:
+        """After a restart: the tasks to put back in the queue, oldest first.
+
+        A job that was mid-run gets one more try (its transcript is cached), then
+        is flagged, so a video that crashes the server can't do it forever.
+        """
+        tasks: list[tuple] = []
+        for job in reversed(self.list()):
+            if job["status"] == "running":
+                if job.get("restarts", 0) >= 1:
+                    self.update(job["id"], status="error", stage="error",
+                                error="Interrupted by a server restart")
+                    continue
+                job = self.update(job["id"], status="queued", stage="queued",
+                                  restarts=job.get("restarts", 0) + 1)
             if job["status"] == "queued":
-                requeue.append(job["id"])
-            elif job["status"] == "running":
-                self.update(job["id"], status="error", error="Interrupted by a server restart")
-        return requeue
+                tasks.append(("process", job["id"]))
+            elif job["status"] == "done":
+                tasks += [("render", job["id"], c["id"]) for c in (self.manifest(job["id"]) or {}).get("clips", [])
+                          if c["status"] in UNFINISHED]
+        return tasks
+
+    def pending_renders(self, owner: str) -> int:
+        """Editor re-renders this visitor is still waiting for."""
+        return sum(c["status"] in UNFINISHED
+                   for j in self.list() if j.get("owner") == owner and j["status"] == "done"
+                   for c in (self.manifest(j["id"]) or {}).get("clips", []))
 
 
 def settings_from_dict(data: dict) -> Settings:
@@ -139,10 +162,13 @@ RENDER_FIELDS = ("output_path", "layout", "status", "error", "emojis", "broll", 
 
 
 class Workers:
-    def __init__(self, store: JobStore):
+    def __init__(self, store: JobStore, parallel: int | None = None):
         self.store = store
-        self.heavy: "queue.Queue[tuple]" = queue.Queue()
-        threading.Thread(target=self._loop, args=(self.heavy,), daemon=True).start()
+        self.parallel = max(1, parallel or int(os.environ.get("CLIPAGENT_WORKERS") or 1))
+        self.projects: "queue.Queue[tuple]" = queue.Queue()
+        self.renders: "queue.Queue[tuple]" = queue.Queue()
+        for q in [self.projects] * self.parallel + [self.renders]:
+            threading.Thread(target=self._loop, args=(q,), daemon=True).start()
 
     def _loop(self, q: "queue.Queue[tuple]") -> None:
         while True:
@@ -155,12 +181,15 @@ class Workers:
                 q.task_done()
 
     # --------------------------------------------------------------- submit
+    def submit(self, task: tuple) -> None:
+        (self.renders if task[0] == "render" else self.projects).put(task)
+
     def process(self, job_id: str) -> None:
-        self.heavy.put(("process", job_id))
+        self.submit(("process", job_id))
 
     def render(self, job_id: str, clip_id: str) -> None:
         self.store.edit_manifest(job_id, lambda m: _set_status(m, clip_id, "queued"))
-        self.heavy.put(("render", job_id, clip_id))
+        self.submit(("render", job_id, clip_id))
 
     # --------------------------------------------------------------- tasks
     def _do_process(self, job_id: str) -> None:
@@ -215,6 +244,7 @@ class Workers:
                     c.update({k: rendered[k] for k in RENDER_FIELDS})
                     c["version"] = c.get("version", 0) + 1
         store.edit_manifest(job_id, apply)
+
 
 def _set_status(manifest: dict, clip_id: str, status: str) -> None:
     for c in manifest["clips"]:

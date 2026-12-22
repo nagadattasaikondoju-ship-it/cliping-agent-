@@ -18,7 +18,7 @@ import urllib.request
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
-from .env import CACHE_DIR
+from .env import CACHE_DIR, write_atomic
 from .models import Clip, Transcript
 
 VIDEO_EXTS = {".mp4", ".mov", ".m4v", ".webm", ".mkv"}
@@ -187,12 +187,13 @@ def fetch(cut: BRollCut, broll_dir: str | None, sources: list[str], log=print) -
         try:
             req = urllib.request.Request(link, headers={"User-Agent": "clipagent/0.2"})
             with urllib.request.urlopen(req, timeout=120) as resp:
-                target.write_bytes(resp.read())
+                data = resp.read()
+            write_atomic(target, lambda tmp: tmp.write_bytes(data))
         except Exception as exc:
             log(f"  b-roll: download from {name} failed ({exc.__class__.__name__})")
-            target.unlink(missing_ok=True)
             continue
-        meta.write_text(json.dumps({"query": cut.query, "credit": credit, "url": link}))
+        info = json.dumps({"query": cut.query, "credit": credit, "url": link})
+        write_atomic(meta, lambda tmp: tmp.write_text(info))
         cut.path, cut.credit = str(target), credit
         return cut
     return None

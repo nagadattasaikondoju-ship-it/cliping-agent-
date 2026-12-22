@@ -76,6 +76,7 @@ function renderNew() {
   const form = $("#new-form"), d = state.defaults;
   if (!features().links) $("#link-input").remove();
   const lim = state.config?.public ? state.config.limits : null;
+  if (state.config?.cloud_gpu) form.elements.whisper_model.parentElement.remove(); // the GPU always uses its best model
   if (lim) {
     const note = $("#public-note");
     note.hidden = false;
@@ -83,7 +84,7 @@ function renderNew() {
       + `up to ${lim.max_clips} clips each, one video at a time. Your projects are visible only in this browser `
       + `and are deleted after ${lim.job_ttl_hours} hours.`;
     form.elements.num_clips.max = lim.max_clips;
-    for (const opt of [...form.elements.whisper_model.options]) {
+    for (const opt of [...(form.elements.whisper_model?.options || [])]) {
       if (!lim.whisper_models.includes(opt.value)) opt.remove();
     }
   }
@@ -158,7 +159,7 @@ async function renderJob(id) {
         <div class="log">${esc(job.log.slice(-40).join("\n"))}</div></div>` : ""}
     ${job.status === "error" ? `<div class="panel"><p class="error">${esc(job.error)}</p>
         <div class="log">${esc(job.log.slice(-40).join("\n"))}</div></div>` : ""}
-    <div class="clips">${job.clips.map(clipCard).join("")}</div>`;
+    <div class="clips">${job.clips.map((c) => clipCard(c, busy)).join("")}</div>`;
   job.clips.forEach((c) => state.seen.add(c.id));
 
   $("#delete-job")?.addEventListener("click", async () => {
@@ -179,7 +180,7 @@ async function renderJob(id) {
   if (busy || rendering) state.pollTimer = setTimeout(() => { if (currentJobId() === id) { renderJob(id); loadJobs(); } }, 2000);
 }
 
-function clipCard(c) {
+function clipCard(c, busy) {
   const s = c.scores || {};
   const bars = ["hook", "flow", "value", "emotion", "pacing", "trend"].map((k) => `
     <span>${k}</span><div class="bar"><div style="width:${Math.round(s[k] || 0)}%"></div></div><span>${Math.round(s[k] || 0)}</span>`).join("");
@@ -200,9 +201,9 @@ function clipCard(c) {
         ${c.reason ? `<div class="reason">${esc(c.reason)}</div>` : ""}
         <div class="bars">${bars}</div>
         <div class="actions">
-          ${features().editing ? `<button class="pill pill-white pill-sm" data-act="edit">Edit</button>` : ""}
+          ${features().editing && !busy ? `<button class="pill pill-white pill-sm" data-act="edit">Edit</button>` : ""}
           ${c.url ? `<a class="pill ${features().editing ? "pill-ghost" : "pill-white"} pill-sm" href="${esc(c.url)}" download>Download</a>` : ""}
-          <button class="icon-btn danger" data-act="delete" title="Delete clip" aria-label="Delete clip"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/></svg></button>
+          ${busy ? "" : `<button class="icon-btn danger" data-act="delete" title="Delete clip" aria-label="Delete clip"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/></svg></button>`}
         </div>
       </div>
     </article>`;
@@ -299,9 +300,7 @@ async function saveEditor(asNew) {
   const job = state.job, body = editorPayload();
   try {
     if (asNew || !state.editing) {
-      const clip = await api(`/api/jobs/${job.id}/clips`, { method: "POST",
-        body: JSON.stringify({ start: body.start, end: body.end, title: body.title || "Custom clip" }) });
-      await api(`/api/jobs/${job.id}/clips/${clip.id}?render=false`, { method: "PATCH", body: JSON.stringify(body) });
+      await api(`/api/jobs/${job.id}/clips`, { method: "POST", body: JSON.stringify(body) });
     } else {
       await api(`/api/jobs/${job.id}/clips/${state.editing.id}`, { method: "PATCH", body: JSON.stringify(body) });
     }

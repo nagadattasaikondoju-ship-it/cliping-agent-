@@ -177,9 +177,11 @@ def test_public_upload_limits(tmp_path, monkeypatch, sample_video):
     assert short.app.state.store.list() == []  # rejected uploads are removed
 
 
-def test_public_studio_has_no_links_or_editing(tmp_path, monkeypatch, sample_video):
+def test_public_studio_switches(tmp_path, monkeypatch, sample_video):
     c = _public_client(tmp_path, monkeypatch)
-    assert c.get("/api/config").json()["features"] == {"links": False, "editing": False}
+    assert c.get("/api/config").json()["features"] == {"links": False, "editing": True}
+    monkeypatch.setenv("CLIPAGENT_EDITING", "0")
+    c = TestClient(create_app(tmp_path / "off", start_workers=False, limits=c.app.state.limits))
     r = c.post("/api/jobs", data={"url": "https://youtu.be/x"})
     assert r.status_code == 400 and "Upload a video file" in r.json()["detail"]
     with open(sample_video, "rb") as fh:
@@ -189,7 +191,7 @@ def test_public_studio_has_no_links_or_editing(tmp_path, monkeypatch, sample_vid
         r = getattr(c, method)(path, json={"start": 0, "end": 10})
         assert r.status_code == 403, path
 
-    # Switched back on with environment variables.
+    # Switched on with environment variables.
     monkeypatch.setenv("CLIPAGENT_LINKS", "1")
     monkeypatch.setenv("CLIPAGENT_EDITING", "1")
     from clipagent.web.server import PublicLimits
