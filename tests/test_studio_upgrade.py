@@ -219,6 +219,10 @@ def test_editing_can_still_be_switched_off(monkeypatch):
      "If you want to survive"),
     ("Here's what nobody tells you about that, playing it safe doesn't protect a brand.",
      "Here's what nobody tells you about that"),
+    ("Would you rather, this clip ended a career for three weeks, one line, millions of followers.",
+     "Would you rather, this clip ended a career"),
+    ("Would you rather? This clip ended a career for three weeks, one line, millions of followers.",
+     "Would you rather? This clip ended a career"),
     ("Hello", "Hello"),
     ("", ""),
 ])
@@ -252,3 +256,27 @@ def test_a_new_clip_keeps_its_style_and_caption(tmp_path):
         "options": {"layout": "blur", "hacker": 1}}).json()
     assert clip["options"] == {"layout": "blur"}
     assert clip["description"] == "d" and clip["hashtags"] == ["a"]
+
+
+# ---------------------------------------------------------------- fast transcription without a GPU
+def test_local_transcription_runs_in_batches(wav, monkeypatch):
+    import types
+
+    import faster_whisper
+
+    seen = {}
+
+    class Batched:
+        def __init__(self, model):
+            pass
+
+        def transcribe(self, audio, **kw):
+            seen.update(kw)
+            word = types.SimpleNamespace(word=" Hi.", start=0.0, end=0.5)
+            return [types.SimpleNamespace(words=[word])], types.SimpleNamespace(language="en")
+
+    monkeypatch.setattr(faster_whisper, "WhisperModel", lambda *a, **k: object())
+    monkeypatch.setattr(faster_whisper, "BatchedInferencePipeline", Batched)
+    out = tr.transcribe(wav, Settings(), log=lambda *_: None)
+    assert [w.text for w in out.words] == ["Hi."]
+    assert seen["batch_size"] > 1 and seen["word_timestamps"] is True

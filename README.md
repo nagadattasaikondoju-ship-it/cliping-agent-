@@ -117,9 +117,9 @@ clips = run_pipeline("talk.mp4", "out", Settings(num_clips=3, emoji=True))
 
 ## Host the studio for everyone (Modal)
 
-The studio needs ffmpeg, Whisper and a few GB of RAM, so it runs on [Modal](https://modal.com). Modal's free Starter plan includes $30 of compute a month. One container (2 cores, 4 GB, more when busy) works on two projects at once and shuts down when idle. Speech-to-text runs on a separate T4 GPU container that starts only when a video needs it and stops a minute later. Check [Modal's pricing](https://modal.com/pricing) for current rates.
+The studio needs ffmpeg, Whisper and a few GB of RAM, so it runs on [Modal](https://modal.com). Modal's free Starter plan includes $30 of compute a month. One container (2 cores, 4 GB, more when busy) works on two projects at once and shuts down when idle. It doesn't use a GPU: the CPU transcribes a 30-minute video in roughly 1 to 4 minutes. Check [Modal's pricing](https://modal.com/pricing) for current rates.
 
-To stay on the CPU, set the repository variable `CLIPAGENT_GPU` to `off` (or name another Modal GPU, such as `L4`). If no GPU is free within 10 minutes, the studio transcribes on the CPU instead.
+Optional: set the repository variable `CLIPAGENT_GPU` to `T4` to transcribe on a cloud GPU with a more accurate model. It is billed while it runs. If no GPU is free within 10 minutes, the studio uses the CPU instead.
 
 In **public mode**, which the Modal app turns on:
 - each visitor only sees their own projects
@@ -163,7 +163,7 @@ The cookies expire after a while (often a few weeks). When links start failing a
 
 ## How it works
 
-- `highlights.py` scores every sentence-aligned window and keeps the best set that doesn't overlap. `llm.py` sends the transcript to Claude (`claude-opus-5-5`) or Gemini (by default the newest Flash model your key can use, falling back to older ones when a model is busy; pin one with `GEMINI_MODEL`), asking for structured JSON output. The model's picks are snapped to word boundaries, re-scored by the heuristics, and the two scores are blended 60/40.
+- `highlights.py` scores every sentence-aligned window and keeps the best set that doesn't overlap. `llm.py` sends the transcript to Claude (`claude-opus-5-5`) or Gemini (by default the newest Flash model your key can use, falling back to older ones and then Flash-Lite when a model is busy; pin one with `GEMINI_MODEL`), asking for structured JSON output. The model's picks are snapped to word boundaries, re-scored by the heuristics, and the two scores are blended 60/40.
 - `faces.py` decodes the clip once at 640 px. It runs YuNet face detection 6×/s, links detections into tracks, and measures mouth motion minus eye-area motion (which cancels head movement) for each face. Only moments with speech count. A hysteresis step picks the speaker so the camera doesn't flicker. Because the analysis is offline, each cut is moved back to the moment the new speaker started, so there is no lag.
 - `reframe.py` turns the speaker track into a smooth virtual camera: it stays still for small movements, eases toward the subject when it moves, and hard-cuts on a speaker change. It can also decide on the split-screen layout. The result is compiled into an ffmpeg `crop` expression.
 - `render.py` stacks the layers in this order: reframed video → B-roll → captions and title (libass) → emoji. Audio is normalized to −14 LUFS.

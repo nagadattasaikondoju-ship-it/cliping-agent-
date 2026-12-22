@@ -81,10 +81,10 @@ def short_title(text: str, max_words: int = 9) -> str:
         if len(picked) + len(s.split()) > max_words:
             break
         picked += s.split()
-    if picked:
+    if len(picked) >= 4 or len(sentences) == 1 and picked:
         return " ".join(picked)
-    words = sentences[0].split()[: max_words - 1]
-    for i in range(len(words) - 1, 1, -1):
+    words = " ".join(sentences).split()[: max_words - 1]
+    for i in range(len(words) - 1, 2, -1):  # a clause of 4+ words
         if words[i][-1] in ",;:":
             return " ".join(words[: i + 1]).rstrip(",;:")
     while len(words) > 3 and _norm(words[-1]) in _TITLE_WEAK_ENDS:

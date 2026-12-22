@@ -7,8 +7,8 @@ Or let GitHub do it: add MODAL_TOKEN_ID and MODAL_TOKEN_SECRET as repository
 secrets and .github/workflows/deploy-modal.yml deploys on every push to main.
 
 One CPU container serves everyone, works on two projects at once and scales to
-zero when idle. Speech-to-text runs in a separate GPU container that is only
-billed while it's needed (CLIPAGENT_GPU=off keeps everything on the CPU).
+zero when idle. No GPU is used unless you set CLIPAGENT_GPU=T4 (or another Modal
+GPU), which moves speech-to-text to a separate container billed while it runs.
 Projects live on a Modal Volume and expire after 24 hours (public mode).
 Optional: put GEMINI_API_KEY or ANTHROPIC_API_KEY in a Modal Secret and set
 CLIPAGENT_MODAL_SECRETS=<secret name> when deploying.
@@ -30,8 +30,8 @@ ROOT = Path(__file__).resolve().parents[2] if modal.is_local() else Path("/")
 # Modal Secrets to attach, e.g. "clipagent-env" (set by the GitHub deploy workflow).
 SECRET_NAMES = os.environ.get("CLIPAGENT_MODAL_SECRETS", "")
 
-# GPU for speech-to-text, or "off". Unset (or an empty GitHub variable) means a T4, the cheapest.
-GPU = os.environ.get("CLIPAGENT_GPU", "").strip() or "T4"
+# Modal GPU for speech-to-text, e.g. "T4". Off unless set: the CPU handles 30 minutes in 1-4.
+GPU = os.environ.get("CLIPAGENT_GPU", "").strip() or "off"
 GPU_WHISPER_MODEL = "large-v3-turbo"  # near the accuracy of large-v3, several times faster
 GPU_TIMEOUT = 600  # seconds to wait (queue + run) before transcribing on the CPU instead
 

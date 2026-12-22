@@ -14,7 +14,7 @@ jobs:
       MODAL_TOKEN_ID: ${{ secrets.MODAL_TOKEN_ID }}
       MODAL_TOKEN_SECRET: ${{ secrets.MODAL_TOKEN_SECRET }}
       CLIPAGENT_MODAL_SECRETS: ${{ vars.CLIPAGENT_MODAL_SECRETS }}
-      # GPU for speech-to-text: empty = T4, "off" = CPU only.
+      # GPU for speech-to-text: empty = CPU only (no GPU cost), or e.g. "T4".
       CLIPAGENT_GPU: ${{ vars.CLIPAGENT_GPU }}
       # Optional, passed to the studio through a Modal Secret named "clipagent-env".
       GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}

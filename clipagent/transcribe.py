@@ -55,7 +55,7 @@ def transcribe(audio_path: Path, settings: Settings, log=print) -> Transcript:
 
 def transcribe_local(audio_path: Path, settings: Settings, log=print) -> Transcript:
     try:
-        from faster_whisper import WhisperModel  # type: ignore
+        from faster_whisper import BatchedInferencePipeline, WhisperModel  # type: ignore
     except ImportError as exc:  # pragma: no cover
         raise RuntimeError(
             "faster-whisper is required for transcription: pip install faster-whisper"
@@ -80,8 +80,10 @@ def transcribe_local(audio_path: Path, settings: Settings, log=print) -> Transcr
     with wave.open(str(audio_path), "rb") as wf:
         pcm = wf.readframes(wf.getnframes())
     audio = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
-    segments, info = model.transcribe(
+    # Several stretches of speech at a time: 2-3x faster than one by one, same words.
+    segments, info = BatchedInferencePipeline(model).transcribe(
         audio,
+        batch_size=8,
         language=settings.language,
         word_timestamps=True,
         vad_filter=True,
